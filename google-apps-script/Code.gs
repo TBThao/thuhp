@@ -901,8 +901,8 @@ function processIncomingTransaction_(ss, tx, opts) {
   const reconciledManualKeys = new Set();
 
   // BẢO VỆ CHỐNG GẠCH NHẦM SANG THÁNG SAU:
-  // Nếu nội dung chỉ định rõ kỳ tháng (VD: T1126), mà ô T11/2026 đã được giáo viên gõ tay "x" (chưa có biên lai tự động "✅ Đã thu"),
-  // thì khớp giao dịch này vào đúng ô T11/2026 đó chứ KHÔNG đẩy sang T12/2026!
+  // Nếu nội dung chuyển khoản chỉ định rõ kỳ tháng (VD: T1126), mà ô tháng đó đã có dấu "x" từ trước
+  // (do giáo viên tự gõ tay hoặc chạy thử nghiệm SIM_), luôn đối soát vào đúng tháng đó chứ KHÔNG nhảy sang tháng kế tiếp!
   if (explicitKeys.length > 0 && matchedStudent.cost > 0) {
     for (let e = 0; e < explicitKeys.length; e++) {
       if (remaining < matchedStudent.cost) break;
@@ -914,15 +914,13 @@ function processIncomingTransaction_(ss, tx, opts) {
       if (cellState.status === 'paid') {
         const cell = studentSheet.getRange(matchedStudent.rowIndex1Based, mc.colIndex + 1);
         const existingNote = cell.getNote() || '';
-        if (existingNote.indexOf('✅ Đã thu') === -1) {
-          cell.setNote(
-            (existingNote ? existingNote + '\n' : '') +
-            '✅ Đã thu ' + formatVnd_(matchedStudent.cost) + ' (đối soát khớp ô đã tích tay) lúc ' + nowStr + ' (' + tx.dedupKey + ')'
-          );
-          remaining -= matchedStudent.cost;
-          reconciledManualKeys.add(mc.key);
-          appliedDescriptions.push(mc.shortLabel + ' (đối soát khớp ô đã tích tay)');
-        }
+        cell.setNote(
+          (existingNote ? existingNote + '\n' : '') +
+          '✅ Đã thu ' + formatVnd_(matchedStudent.cost) + ' (đối soát khớp kỳ đã đánh dấu trước đó) lúc ' + nowStr + ' (' + tx.dedupKey + ')'
+        );
+        remaining -= matchedStudent.cost;
+        reconciledManualKeys.add(mc.key);
+        appliedDescriptions.push(mc.shortLabel + ' (đối soát khớp kỳ đã đánh dấu)');
       }
     }
   }
