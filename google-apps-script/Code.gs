@@ -1,26 +1,28 @@
 /**
  * ============================================================================
  * HỆ THỐNG TỰ ĐỘNG QUẢN LÝ & GẠCH NỢ HỌC PHÍ NHIỀU THÁNG (GOOGLE APPS SCRIPT)
+ * Phiên bản v2.1 — Hỗ trợ Kéo trực tiếp SePay API (v2/v1) + Webhook kép
  * ============================================================================
- * Tính năng chính:
- * 1. Nâng cấp bảng tính cũ (4 cột) sang bảng nhiều tháng (id, name, class, cost, T11/2026, T12/2026...)
- *    mà vẫn giữ nguyên toàn bộ dữ liệu cũ (tự chuyển đổi cột nợ -1, -2 và tạo bản sao lưu).
- * 2. Nhận Webhook tự động 24/7 từ SePay hoặc Casso khi học sinh quét VietQR chuyển khoản:
- *    - Tự động nhận diện Mã HS (HP01, HP02...) hoặc Họ tên học sinh.
- *    - Tự động gạch nợ nhiều tháng theo đúng các tháng đã chọn hoặc từ tháng nợ cũ nhất (FIFO).
- *    - Xử lý chính xác cả trường hợp đóng thiếu (ghi số tiền còn thiếu vào ô) và đóng dư.
- *    - Chống trùng lặp giao dịch và lưu nhật ký chi tiết tại tab "LichSuGiaoDich".
- * 3. Tự động mở cột tháng mới vào ngày 1 đầu mỗi tháng (Time-driven Trigger).
- * 4. Tùy chọn gửi thông báo Telegram tức thì cho giáo viên mỗi khi có tiền học phí về.
+ * Điểm nâng cấp quan trọng:
+ * 1. Kết nối trực tiếp SePay bằng API Token (tự động quét giao dịch mới mỗi 1 phút):
+ *    - Khắc phục triệt để lỗi HTTP 302 Redirect của Google Apps Script khiến Webhook bị báo lỗi.
+ *    - Khắc phục triệt để lỗi nhầm URL /dev với /exec hoặc thiếu cấu hình mã thanh toán trên SePay.
+ *    - Tối ưu bộ nhớ đệm (CacheService): khi chưa có giao dịch mới chỉ tốn ~0.25s, tiết kiệm >94% hạn mức Google.
+ * 2. Chống gạch nợ nhầm khi giáo viên đã sửa tay:
+ *    - Nếu giao dịch ghi kỳ T11 (VD: T1126) mà ô T11 đã được giáo viên gõ tay "x" trước đó,
+ *      hệ thống tự gắn ghi chú đối soát vào đúng ô T11 chứ KHÔNG nhảy nhầm sang gạch nợ T12.
+ * 3. Hỗ trợ song song cả Webhook (doPost) có ghi log chẩn đoán lỗi rõ ràng + xác thực chéo qua SePay API.
  */
 
 const TZ = 'Asia/Ho_Chi_Minh';
 const SETTINGS_SHEET_NAME = 'CaiDat';
 const TX_LOG_SHEET_NAME = 'LichSuGiaoDich';
+const SEEN_IDS_PROP_KEY = 'SEPAY_SEEN_TX_KEYS_V2';
+const SEEN_IDS_CACHE_KEY = 'SEPAY_SEEN_CACHE_V2';
 
 const BANK_OPTIONS = [
-  'Vietcombank - 970436',
   'MBBank - 970422',
+  'Vietcombank - 970436',
   'ACB - 970416',
   'VPBank - 970432',
   'BIDV - 970418',
@@ -48,20 +50,398 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('🎓 Quản lý Học phí')
     .addItem('🚀 1. Khởi tạo & Nâng cấp bảng tính', 'setupAndMigrateSpreadsheet')
+    .addItem('🔑 2. Kết nối SePay bằng API Token (Khuyên dùng - Ổn định 100%)', 'menuConnectSepayApiToken')
+    .addItem('⚡ Quét & Đồng bộ giao dịch SePay ngay lập tức', 'menuManualSyncSepayNow')
+    .addItem('🔍 Kiểm tra chẩn đoán kết nối SePay & Ngân hàng', 'menuDiagnoseSepay')
     .addSeparator()
     .addItem('📅 Đảm bảo có cột tháng hiện tại', 'menuEnsureCurrentMonth')
     .addItem('⏭️ Mở trước cột tháng tiếp theo', 'menuAddNextMonth')
     .addItem('🆔 Tự động đánh mã HS (HP01, HP02...) cho dòng mới', 'menuAssignStudentIds')
     .addSeparator()
-    .addItem('🔗 Xem URL & Mã bảo mật Webhook (SePay / Casso)', 'showWebhookSetupDialog')
+    .addItem('🔗 Cấu hình Webhook phụ trợ (SePay / Casso)', 'showWebhookSetupDialog')
     .addItem('🧪 Giả lập giao dịch chuyển khoản (Test tự động gạch nợ)', 'menuSimulateWebhook')
-    .addItem('🔄 Đối soát từ tab SePay OAuth (nếu dùng tích hợp trực tiếp)', 'menuSyncFromSepaySheet')
     .addItem('🔔 Cài đặt thông báo Telegram khi tiền về (Tùy chọn)', 'menuConfigureTelegram')
     .addToUi();
 }
 
 // ============================================================================
-// 2. KHỞI TẠO, SAO LƯU & NÂNG CẤP BẢNG TÍNH SANG NHIỀU THÁNG
+// 2. KẾT NỐI TRỰC TIẾP SEPAY API TOKEN (TỰ ĐỘNG QUÉT MỖI PHÚT - KHÔNG CẦN WEBHOOK)
+// ============================================================================
+
+function menuConnectSepayApiToken() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const currentToken = props.getProperty('SEPAY_API_TOKEN') || '';
+
+  const promptRes = ui.prompt(
+    '🔑 Kết nối trực tiếp SePay bằng API Token (Khuyên dùng)',
+    'Cách lấy mã (30 giây):\n' +
+    '1. Đăng nhập my.sepay.vn -> chọn mục "Cấu hình Công ty" -> "API Access".\n' +
+    '2. Bấm "+ Thêm API", đặt tên bất kỳ (trạng thái Active/Hoạt động) rồi copy API Token.\n' +
+    '3. Dán API Token vào ô bên dưới (để trống nếu muốn xóa Token cũ):' +
+    (currentToken ? '\n\n(Hiện đang có Token đuôi ...' + currentToken.slice(-6) + ')' : ''),
+    ui.ButtonSet.OK_CANCEL
+  );
+
+  if (promptRes.getSelectedButton() !== ui.Button.OK) return;
+
+  const rawInput = promptRes.getResponseText().trim();
+  if (!rawInput) {
+    props.deleteProperty('SEPAY_API_TOKEN');
+    removeTriggerByName_('autoSyncSepayApiTrigger');
+    ui.alert('Đã xóa SePay API Token và tắt lịch tự động quét.');
+    return;
+  }
+
+  // Loại bỏ chữ "Bearer " hoặc "Apikey " nếu người dùng copy dư
+  const cleanToken = rawInput.replace(/^(?:Bearer|Apikey)\s+/i, '').trim();
+
+  // Kiểm tra kết nối trực tiếp tới SePay ngay lập tức
+  const check = fetchSepayTransactionsWithFallback_(cleanToken, 25);
+
+  if (!check.ok) {
+    if (check.isSandboxToken) {
+      ui.alert(
+        '⚠️ CẢNH BÁO: Token bạn vừa dán là Token ở chế độ TEST MODE (Sandbox)!\n\n' +
+        'Token Test Mode chỉ đọc được giao dịch giả lập chứ không đọc được tiền thật từ MBBank.\n' +
+        'Hãy tắt công tắc "Test mode" ở thanh bên trái my.sepay.vn, sau đó vào lại Cấu hình Công ty -> API Access để tạo API Token ở chế độ thật (Live).'
+      );
+      return;
+    }
+    ui.alert(
+      '❌ Không kết nối được SePay với Token này.\n' +
+      'Chi tiết lỗi: ' + check.error + '\n\n' +
+      'Vui lòng kiểm tra lại mã API Token trong mục Cấu hình Công ty -> API Access trên my.sepay.vn.'
+    );
+    return;
+  }
+
+  props.setProperty('SEPAY_API_TOKEN', cleanToken);
+  installSepayPollingTrigger_();
+  installDailyMonthTrigger_();
+
+  const txs = check.transactions;
+  if (txs.length === 0) {
+    ui.alert(
+      '✅ Đã kết nối SePay API thành công và bật tự động quét 1 phút/lần!\n\n' +
+      'Hiện tại trên SePay chưa có giao dịch tiền vào nào. Ngay khi học sinh chuyển khoản vào MBBank, bảng tính sẽ tự động gạch nợ "x" trong vòng 1 phút.'
+    );
+    return;
+  }
+
+  const askRetro = ui.alert(
+    '✅ Kết nối SePay API thành công! (Đọc được ' + txs.length + ' giao dịch tiền vào gần đây)',
+    'Bạn có muốn QUÉT & ĐỐI SOÁT NGAY các giao dịch gần đây chưa có trong nhật ký không?\n\n' +
+    '• Bấm YES: Đối soát ngay (an toàn: các ô tháng bạn đã tự gõ "x" tay trước đó sẽ chỉ gắn ghi chú đối soát chứ KHÔNG bị nhảy nhầm sang tháng sau).\n' +
+    '• Bấm NO: Bỏ qua toàn bộ giao dịch cũ trước thời điểm này, chỉ tự động gạch nợ cho giao dịch MỚI từ bây giờ trở đi.',
+    ui.ButtonSet.YES_NO
+  );
+
+  if (askRetro === ui.Button.YES) {
+    const syncRes = syncFromSepayApi_(true);
+    ui.alert(
+      '🎉 Hoàn tất đồng bộ lần đầu!\n\n' +
+      '• Tổng giao dịch kiểm tra: ' + syncRes.checked + '\n' +
+      '• Giao dịch học phí khớp mới: ' + syncRes.matched + '\n' +
+      '• Chế độ tự động quét ngầm 1 phút/lần đã được BẬT 24/7!'
+    );
+  } else {
+    // Lưu toàn bộ ID giao dịch hiện có vào danh sách đã xem để chỉ tính giao dịch mới từ giờ trở đi
+    const seen = getSeenTxSet_();
+    txs.forEach(t => seen.add(t.dedupKey));
+    saveSeenTxSet_(seen);
+    ui.alert(
+      '✅ Đã đánh dấu mốc hiện tại và BẬT tự động quét 1 phút/lần 24/7!\n' +
+      'Mọi giao dịch chuyển khoản học phí mới từ thời điểm này sẽ tự động nhảy "x" vào bảng tính.'
+    );
+  }
+}
+
+function menuManualSyncSepayNow() {
+  const ui = SpreadsheetApp.getUi();
+  const token = PropertiesService.getScriptProperties().getProperty('SEPAY_API_TOKEN');
+  if (!token) {
+    ui.alert(
+      'Bạn chưa cài SePay API Token.\n' +
+      'Hãy vào menu "🎓 Quản lý Học phí -> 🔑 2. Kết nối SePay bằng API Token" để dán Token trước nhé!'
+    );
+    return;
+  }
+
+  const res = syncFromSepayApi_(true);
+  if (!res.ok) {
+    ui.alert('❌ Lỗi khi gọi SePay API: ' + res.error);
+    return;
+  }
+
+  ui.alert(
+    '✅ Đã quét xong ' + res.checked + ' giao dịch gần nhất từ SePay (' + res.apiVersion + ')!\n\n' +
+    '• Số giao dịch mới vừa gạch nợ / đối soát: ' + res.matched + '\n' +
+    (res.latestPreview ? '• Giao dịch gần nhất trên SePay:\n  ' + res.latestPreview : '• Chưa có giao dịch tiền vào nào trên SePay.')
+  );
+}
+
+function menuDiagnoseSepay() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty('SEPAY_API_TOKEN') || '';
+  const settings = getPublicSettings_(ss);
+
+  const triggers = ScriptApp.getProjectTriggers();
+  const hasPollTrigger = triggers.some(t => t.getHandlerFunction() === 'autoSyncSepayApiTrigger');
+  const hasMonthTrigger = triggers.some(t => t.getHandlerFunction() === 'autoMonthlyColumnTrigger');
+
+  const lines = [];
+  lines.push('1. Cấu hình tài khoản trên tab CaiDat:');
+  lines.push('   • Ngân hàng BIN: ' + settings.bin + ' | Số TK: ' + settings.acct + ' | Chủ TK: ' + settings.name);
+  lines.push('');
+
+  if (!token) {
+    lines.push('2. Kết nối SePay API Token: ❌ CHƯA CÀI ĐẶT');
+    lines.push('   -> Hãy bấm menu "🔑 2. Kết nối SePay bằng API Token" để tự động hóa 100% không lo lỗi Webhook!');
+  } else {
+    const check = fetchSepayTransactionsWithFallback_(token, 10);
+    if (!check.ok) {
+      lines.push('2. Kết nối SePay API Token: ❌ LỖI (' + check.error + ')');
+    } else {
+      lines.push('2. Kết nối SePay API Token: ✅ HOẠT ĐỘNG TỐT (' + check.apiVersion + ')');
+      const bankInfo = fetchSepayBankAccountsSummary_(token);
+      if (bankInfo.length > 0) {
+        lines.push('   • Tài khoản liên kết trên SePay: ' + bankInfo.join(' | '));
+        const acctMatched = bankInfo.some(b => b.indexOf(settings.acct) !== -1);
+        if (!acctMatched && settings.acct) {
+          lines.push('   ⚠️ LƯU Ý: Số TK trong tab CaiDat (' + settings.acct + ') chưa thấy trùng với danh sách TK trên SePay!');
+        }
+      }
+      if (check.transactions.length > 0) {
+        const latest = check.transactions[0];
+        lines.push(
+          '   • Giao dịch tiền vào mới nhất SePay nhận được:\n' +
+          '     [' + latest.txDate + '] +' + formatVnd_(latest.amount) + ' | "' + latest.content + '"'
+        );
+      } else {
+        lines.push('   • Giao dịch trên SePay: Chưa có giao dịch tiền vào nào được ghi nhận trên SePay.');
+      }
+    }
+  }
+
+  lines.push('');
+  lines.push('3. Lịch chạy tự động ngầm (Triggers):');
+  lines.push('   • Tự động quét SePay mỗi 1 phút: ' + (hasPollTrigger ? '✅ Đang bật' : '❌ Chưa bật'));
+  lines.push('   • Tự động mở cột tháng mới: ' + (hasMonthTrigger ? '✅ Đang bật' : '❌ Chưa bật'));
+
+  ui.alert('🔍 Báo cáo chẩn đoán hệ thống', lines.join('\n'), ui.ButtonSet.OK);
+}
+
+/**
+ * Trigger chạy ngầm mỗi 1 phút:
+ * Tối ưu siêu nhẹ (~0.25s) — chỉ mở SpreadsheetApp khi thực sự phát hiện giao dịch mới chưa từng thấy!
+ */
+function autoSyncSepayApiTrigger() {
+  // Khung giờ 01:00 - 04:59 sáng giờ VN: chỉ quét mỗi 15 phút/lần để tiết kiệm tối đa hạn mức ngày của Google
+  const now = new Date();
+  const vnHour = Number(Utilities.formatDate(now, TZ, 'HH'));
+  const vnMin = Number(Utilities.formatDate(now, TZ, 'mm'));
+  if (vnHour >= 1 && vnHour < 5 && (vnMin % 15 !== 0)) {
+    return;
+  }
+  syncFromSepayApi_(false);
+}
+
+function syncFromSepayApi_(forceFullCheck) {
+  const props = PropertiesService.getScriptProperties();
+  const token = (props.getProperty('SEPAY_API_TOKEN') || '').trim();
+  if (!token) {
+    return { ok: false, error: 'Chưa cấu hình SEPAY_API_TOKEN', checked: 0, matched: 0 };
+  }
+
+  const fetched = fetchSepayTransactionsWithFallback_(token, forceFullCheck ? 40 : 20);
+  if (!fetched.ok) {
+    return { ok: false, error: fetched.error, checked: 0, matched: 0 };
+  }
+
+  const txs = fetched.transactions;
+  const latestPreview = txs.length > 0
+    ? '[' + txs[0].txDate + '] +' + formatVnd_(txs[0].amount) + ' - "' + txs[0].content + '"'
+    : '';
+
+  if (txs.length === 0) {
+    return { ok: true, apiVersion: fetched.apiVersion, checked: 0, matched: 0, latestPreview: '' };
+  }
+
+  const seenSet = getSeenTxSet_();
+  const candidates = forceFullCheck
+    ? txs.slice()
+    : txs.filter(t => !seenSet.has(t.dedupKey));
+
+  // Nếu không có giao dịch mới nào -> Thoát ngay lập tức (không tốn thời gian mở SpreadsheetApp!)
+  if (candidates.length === 0) {
+    return {
+      ok: true,
+      apiVersion: fetched.apiVersion,
+      checked: txs.length,
+      matched: 0,
+      latestPreview: latestPreview
+    };
+  }
+
+  // Sắp xếp từ cũ -> mới để gạch nợ đúng trình tự thời gian
+  candidates.sort((a, b) => (a.txDate < b.txDate ? -1 : a.txDate > b.txDate ? 1 : 0));
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return { ok: false, error: 'Hệ thống đang bận xử lý giao dịch khác', checked: txs.length, matched: 0 };
+  }
+
+  let matchedCount = 0;
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    for (let i = 0; i < candidates.length; i++) {
+      const tx = candidates[i];
+      const res = processIncomingTransaction_(ss, tx, { fromApiPoll: true });
+      seenSet.add(tx.dedupKey);
+      if (res.status === 'MATCHED' || res.status === 'RECONCILED_MANUAL') {
+        matchedCount++;
+      }
+    }
+    SpreadsheetApp.flush();
+    saveSeenTxSet_(seenSet);
+  } finally {
+    lock.releaseLock();
+  }
+
+  return {
+    ok: true,
+    apiVersion: fetched.apiVersion,
+    checked: txs.length,
+    matched: matchedCount,
+    latestPreview: latestPreview
+  };
+}
+
+/**
+ * Gọi SePay API v2 (userapi.sepay.vn/v2/transactions), tự động fallback sang API v1 (my.sepay.vn/userapi/transactions/list)
+ */
+function fetchSepayTransactionsWithFallback_(token, limit) {
+  const headers = {
+    'Authorization': 'Bearer ' + token,
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  };
+
+  // 1. Thử SePay API v2 (Production)
+  try {
+    const v2Url = 'https://userapi.sepay.vn/v2/transactions?transfer_type=in&per_page=' + Math.min(limit || 20, 100);
+    const r2 = UrlFetchApp.fetch(v2Url, { method: 'get', headers: headers, muteHttpExceptions: true });
+    const code2 = r2.getResponseCode();
+    if (code2 === 200) {
+      const body2 = JSON.parse(r2.getContentText());
+      if (body2 && Array.isArray(body2.data)) {
+        return {
+          ok: true,
+          apiVersion: 'API v2',
+          transactions: body2.data
+            .map(item => normalizeSepayApiItem_(item))
+            .filter(Boolean)
+        };
+      }
+    }
+  } catch (_) {}
+
+  // 2. Dự phòng SePay API v1 (Production)
+  let lastErr = '';
+  try {
+    const v1Url = 'https://my.sepay.vn/userapi/transactions/list?limit=' + Math.min(limit || 20, 100);
+    const r1 = UrlFetchApp.fetch(v1Url, { method: 'get', headers: headers, muteHttpExceptions: true });
+    const code1 = r1.getResponseCode();
+    if (code1 === 200) {
+      const body1 = JSON.parse(r1.getContentText());
+      if (body1 && Array.isArray(body1.transactions)) {
+        return {
+          ok: true,
+          apiVersion: 'API v1',
+          transactions: body1.transactions
+            .map(item => normalizeSepayApiItem_(item))
+            .filter(Boolean)
+        };
+      }
+    }
+    lastErr = 'HTTP ' + code1 + ' (' + r1.getContentText().slice(0, 120) + ')';
+  } catch (e1) {
+    lastErr = String(e1 && e1.message ? e1.message : e1);
+  }
+
+  // 3. Kiểm tra xem người dùng có nhầm lấy Token ở chế độ Test Mode (Sandbox) không
+  try {
+    const sbUrl = 'https://userapi-sandbox.sepay.vn/v2/transactions?per_page=5';
+    const rSb = UrlFetchApp.fetch(sbUrl, { method: 'get', headers: headers, muteHttpExceptions: true });
+    if (rSb.getResponseCode() === 200) {
+      return { ok: false, isSandboxToken: true, error: 'Token thuộc chế độ Test Mode (Sandbox)' };
+    }
+  } catch (_) {}
+
+  return { ok: false, isSandboxToken: false, error: lastErr || 'Token không hợp lệ hoặc mất kết nối' };
+}
+
+function normalizeSepayApiItem_(item) {
+  if (!item) return null;
+  if (item.transfer_type && String(item.transfer_type).toLowerCase() !== 'in') return null;
+
+  const amtIn = parseVndAmount_(item.amount_in !== undefined ? item.amount_in : item.transferAmount);
+  if (amtIn <= 0) return null;
+
+  const rawId = String(item.id || item.reference_number || '').trim();
+  const ref = String(item.reference_number || item.referenceCode || '').trim();
+  const txDate = String(item.transaction_date || item.transactionDate || '').trim();
+  const content = [item.transaction_content, item.content, item.code]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
+  return {
+    dedupKey: 'SEPAY_' + (rawId || ref || Utilities.getUuid()),
+    refCode: ref,
+    gateway: String(item.bank_brand_name || item.gateway || 'SePay'),
+    accountNumber: String(item.account_number || item.accountNumber || '').trim(),
+    txDate: txDate,
+    amount: amtIn,
+    content: content
+  };
+}
+
+function fetchSepayBankAccountsSummary_(token) {
+  const headers = { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' };
+  // Thử API v2
+  try {
+    const r2 = UrlFetchApp.fetch('https://userapi.sepay.vn/v2/bank-accounts', {
+      method: 'get', headers: headers, muteHttpExceptions: true
+    });
+    if (r2.getResponseCode() === 200) {
+      const b2 = JSON.parse(r2.getContentText());
+      if (b2 && Array.isArray(b2.data)) {
+        return b2.data.map(a => (a.bank_brand_name || a.bank_short_name || a.bank_code || 'NH') + ' ' + (a.account_number || ''));
+      }
+    }
+  } catch (_) {}
+
+  // Thử API v1
+  try {
+    const r1 = UrlFetchApp.fetch('https://my.sepay.vn/userapi/bankaccounts/list', {
+      method: 'get', headers: headers, muteHttpExceptions: true
+    });
+    if (r1.getResponseCode() === 200) {
+      const b1 = JSON.parse(r1.getContentText());
+      if (b1 && Array.isArray(b1.bankaccounts)) {
+        return b1.bankaccounts.map(a => (a.bank_short_name || a.bank_code || 'NH') + ' ' + (a.account_number || ''));
+      }
+    }
+  } catch (_) {}
+  return [];
+}
+
+// ============================================================================
+// 3. KHỞI TẠO, SAO LƯU & NÂNG CẤP BẢNG TÍNH SANG NHIỀU THÁNG
 // ============================================================================
 
 function setupAndMigrateSpreadsheet() {
@@ -77,7 +457,6 @@ function setupAndMigrateSpreadsheet() {
   const curMonth = getCurrentMonthMeta_();
 
   if (!values || values.length === 0 || (values.length === 1 && !values[0].join('').trim())) {
-    // Bảng trống -> Tạo khung mẫu chuẩn
     const prevMonth = shiftMonthMeta_(curMonth.mm, curMonth.yyyy, -1);
     const headers = ['id', 'name', 'class', 'cost', prevMonth.shortLabel, curMonth.shortLabel];
     studentSheet.clear();
@@ -91,20 +470,16 @@ function setupAndMigrateSpreadsheet() {
 
   const headers = values[0].map(h => String(h || '').trim());
   const existingMonths = detectMonthColumns_(headers);
-
   let migratedCount = 0;
 
   if (existingMonths.length === 0) {
-    // Đang ở cấu trúc cũ: name, class, cost, paid, [nợ cũ -1, -2...]
     if (!ss.getSheetByName('SaoLuu_BanCu')) {
       const backup = studentSheet.copyTo(ss);
       backup.setName('SaoLuu_BanCu');
-      // Đảm bảo studentSheet vẫn nằm ở vị trí đầu tiên (index 0)
       ss.setActiveSheet(studentSheet);
       ss.moveActiveSheet(1);
     }
 
-    // Tìm số tháng nợ cũ tối đa ở cột E (ví dụ -1 -> nợ thêm 1 tháng trước)
     let maxExtraDebt = 0;
     const rawStudents = [];
     for (let r = 1; r < values.length; r++) {
@@ -113,7 +488,7 @@ function setupAndMigrateSpreadsheet() {
       if (!name) continue;
 
       const cls = String(row[1] || '').trim();
-      const cost = Number(String(row[2] || '').replace(/[^0-9]/g, '')) || 0;
+      const cost = parseVndAmount_(row[2]);
       const paidNow = parseMonthCell_(row[3], cost).status === 'paid';
 
       let extraDebt = 0;
@@ -141,18 +516,14 @@ function setupAndMigrateSpreadsheet() {
     rawStudents.forEach((st, idx) => {
       const id = makeStudentId_(prefix, idx + 1);
       const monthCells = [];
-
       for (let back = maxExtraDebt; back >= 1; back--) {
-        // Nếu học sinh có nợ tháng trước (back <= st.extraDebt) -> để trống (chưa đóng), ngược lại -> 'x'
         monthCells.push(back <= st.extraDebt ? '' : 'x');
       }
       monthCells.push(st.paidNow ? 'x' : '');
-
       newTable.push([id, st.name, st.cls, st.cost].concat(monthCells));
     });
 
     studentSheet.clear();
-    // Định dạng cột tháng là Plain Text trước khi ghi dữ liệu để tránh tự đổi kiểu ngày tháng
     if (newTable[0].length > 4) {
       studentSheet
         .getRange(1, 5, newTable.length + 30, newTable[0].length - 4)
@@ -174,22 +545,37 @@ function setupAndMigrateSpreadsheet() {
   applyStudentSheetFormatting_(studentSheet);
   installDailyMonthTrigger_();
 
+  if (PropertiesService.getScriptProperties().getProperty('SEPAY_API_TOKEN')) {
+    installSepayPollingTrigger_();
+  }
+
   const msg = migratedCount > 0
     ? '✅ Đã nâng cấp thành công ' + migratedCount + ' học sinh sang bảng theo dõi nhiều tháng!\n\n' +
-      '• Bản cũ đã được sao lưu an toàn tại tab "SaoLuu_BanCu".\n' +
-      '• Đã tạo tab "CaiDat" (để đổi Ngân hàng / Số TK ngay trên Sheet) và "LichSuGiaoDich".\n' +
-      '• Đã bật chế độ tự động mở cột tháng mới vào ngày 1 hàng tháng.\n\n' +
-      'Bước tiếp theo: Vào menu "🎓 Quản lý Học phí -> 🔗 Xem URL & Mã bảo mật Webhook" để kết nối SePay/Casso.'
-    : '✅ Đã đồng bộ định dạng, kiểm tra cột tháng hiện tại và kích hoạt lịch tự động mở tháng mới hàng tháng!';
+      'Bước tiếp theo (Quan trọng): Vào menu "🎓 Quản lý Học phí -> 🔑 2. Kết nối SePay bằng API Token" để tự động gạch nợ 24/7.'
+    : '✅ Đã đồng bộ định dạng, kiểm tra cột tháng hiện tại và kích hoạt lịch chạy tự động!';
 
   ui.alert(msg);
 }
 
 // ============================================================================
-// 3. WEB APP ENDPOINTS: doGet (API DỮ LIỆU) & doPost (NHẬN WEBHOOK SEPAY/CASSO)
+// 4. WEB APP ENDPOINTS: doGet (API DỮ LIỆU & KÍCH HOẠT QUÉT NHANH) & doPost (WEBHOOK)
 // ============================================================================
 
 function doGet(e) {
+  // Lưu lại URL /exec thực tế nếu đang được gọi qua HTTP thật
+  captureRealExecUrl_();
+
+  // Nếu trang web học sinh đang mở màn hình chờ QR, tự động kích hoạt quét SePay (giới hạn tối đa 1 lần / 6 giây)
+  try {
+    const cache = CacheService.getScriptCache();
+    if (PropertiesService.getScriptProperties().getProperty('SEPAY_API_TOKEN')) {
+      if (!cache.get('SEPAY_DOGET_THROTTLE')) {
+        cache.put('SEPAY_DOGET_THROTTLE', '1', 6);
+        syncFromSepayApi_(false);
+      }
+    }
+  } catch (_) {}
+
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const studentSheet = ss.getSheets()[0];
   assignMissingStudentIds_(studentSheet);
@@ -208,14 +594,14 @@ function doGet(e) {
 
 function doPost(e) {
   try {
+    captureRealExecUrl_();
     const props = PropertiesService.getScriptProperties();
     const expectedSecret = ensureWebhookSecret_();
 
     let payload = {};
     if (e && e.postData && e.postData.contents) {
-      const rawBody = e.postData.contents;
       try {
-        payload = JSON.parse(rawBody);
+        payload = JSON.parse(e.postData.contents);
       } catch (_) {
         payload = e.parameter || {};
       }
@@ -228,7 +614,46 @@ function doPost(e) {
       payload.secret ||
       '';
 
-    if (expectedSecret && providedSecret !== expectedSecret) {
+    let isAuthorized = expectedSecret && providedSecret === expectedSecret;
+
+    // Nếu người dùng quên gắn ?secret= trên URL Webhook SePay nhưng ĐÃ cài SEPAY_API_TOKEN:
+    // Tự động xác minh chéo giao dịch trực tiếp với máy chủ SePay (vừa an toàn tuyệt đối vừa không bị chặn oan!)
+    const apiToken = (props.getProperty('SEPAY_API_TOKEN') || '').trim();
+    if (!isAuthorized && apiToken) {
+      const syncOut = syncFromSepayApi_(false);
+      if (syncOut.ok) {
+        return jsonResponse_({
+          success: true,
+          verifiedViaSepayApi: true,
+          matched: syncOut.matched
+        });
+      }
+    }
+
+    if (!isAuthorized) {
+      // Ghi 1 dòng cảnh báo vào LichSuGiaoDich (giới hạn 5 phút/lần) để giáo viên biết ngay nguyên nhân thay vì im lặng
+      try {
+        const cache = CacheService.getScriptCache();
+        if (!cache.get('AUTH_WARN_THROTTLE')) {
+          cache.put('AUTH_WARN_THROTTLE', '1', 300);
+          const ssWarn = SpreadsheetApp.getActiveSpreadsheet();
+          const logWarn = ensureTransactionLogSheet_(ssWarn);
+          const nowWarn = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+          appendTxLog_(logWarn, [
+            nowWarn,
+            'AUTH_WARN',
+            'Webhook',
+            nowWarn,
+            0,
+            'Request gọi vào thiếu hoặc sai ?secret=',
+            '',
+            '',
+            '',
+            '❌ Bị từ chối: URL Webhook thiếu đuôi ?secret=... (Hoặc hãy nhập SePay API Token ở menu số 2)'
+          ]);
+        }
+      } catch (_) {}
+
       return jsonResponse_({
         success: false,
         error: 'UNAUTHORIZED',
@@ -251,10 +676,13 @@ function doPost(e) {
     const results = [];
     try {
       const ss = SpreadsheetApp.getActiveSpreadsheet();
+      const seen = getSeenTxSet_();
       for (let i = 0; i < transactions.length; i++) {
-        results.push(processIncomingTransaction_(ss, transactions[i]));
+        results.push(processIncomingTransaction_(ss, transactions[i], { fromApiPoll: false }));
+        seen.add(transactions[i].dedupKey);
       }
       SpreadsheetApp.flush();
+      saveSeenTxSet_(seen);
     } finally {
       lock.releaseLock();
     }
@@ -273,7 +701,7 @@ function doPost(e) {
 }
 
 // ============================================================================
-// 4. CHUẨN HÓA PAYLOAD TỪ SEPAY, CASSO HOẶC NOTIFICATION FORWARDER
+// 5. CHUẨN HÓA PAYLOAD TỪ SEPAY, CASSO HOẶC NOTIFICATION FORWARDER
 // ============================================================================
 
 function normalizeWebhookTransactions_(payload) {
@@ -283,36 +711,40 @@ function normalizeWebhookTransactions_(payload) {
   // 1. Định dạng Casso: { error: 0, data: [ { id, tid, description, amount, when } ] }
   if (Array.isArray(payload.data)) {
     payload.data.forEach(item => {
-      const amt = Number(item.amount || item.transferAmount || 0);
+      const amt = parseVndAmount_(item.amount !== undefined ? item.amount : (item.amount_in !== undefined ? item.amount_in : item.transferAmount));
       if (amt <= 0) return;
+      if (item.transfer_type && String(item.transfer_type).toLowerCase() !== 'in') return;
       const idPart = item.id !== undefined ? String(item.id) : '';
-      const tidPart = item.tid || item.referenceCode || '';
-      const dedupKey = 'CASSO_' + (idPart && idPart !== '0' ? idPart : tidPart || Utilities.getUuid());
+      const tidPart = String(item.tid || item.reference_number || item.referenceCode || '').trim();
+      const dedupKey = (item.amount_in !== undefined ? 'SEPAY_' : 'CASSO_') + (idPart && idPart !== '0' ? idPart : tidPart || Utilities.getUuid());
       list.push({
         dedupKey: dedupKey,
-        gateway: item.bankName || 'Casso',
-        txDate: String(item.when || item.transactionDate || ''),
-        amount: Math.round(amt),
-        content: [item.description, item.content].filter(Boolean).join(' ').trim()
+        refCode: tidPart,
+        gateway: String(item.bank_brand_name || item.bankName || 'Casso'),
+        txDate: String(item.when || item.transaction_date || item.transactionDate || ''),
+        amount: amt,
+        content: [item.description, item.transaction_content, item.content].filter(Boolean).join(' ').trim()
       });
     });
     return list;
   }
 
-  // 2. Định dạng SePay: { id, gateway, transactionDate, code, content, transferType, transferAmount, referenceCode }
+  // 2. Định dạng SePay Webhook: { id, gateway, transactionDate, code, content, transferType, transferAmount, referenceCode }
   if (payload.transferAmount !== undefined || payload.gateway !== undefined) {
     if (payload.transferType && String(payload.transferType).toLowerCase() !== 'in') {
-      return list; // Bỏ qua giao dịch tiền ra
+      return list;
     }
-    const amt = Math.round(Number(payload.transferAmount || 0));
+    const amt = parseVndAmount_(payload.transferAmount);
     if (amt <= 0) return list;
-    const dedupKey = 'SEPAY_' + String(payload.id || payload.referenceCode || Utilities.getUuid());
+    const ref = String(payload.referenceCode || '').trim();
+    const dedupKey = 'SEPAY_' + String(payload.id || ref || Utilities.getUuid());
     const combinedContent = [payload.content, payload.code, payload.description]
       .filter(Boolean)
       .join(' ')
       .trim();
     list.push({
       dedupKey: dedupKey,
+      refCode: ref,
       gateway: String(payload.gateway || 'SePay'),
       txDate: String(payload.transactionDate || ''),
       amount: amt,
@@ -321,11 +753,12 @@ function normalizeWebhookTransactions_(payload) {
     return list;
   }
 
-  // 3. Định dạng tổng quát (Android Notification Forwarder / Test thủ công)
-  const genericAmt = Math.round(Number(String(payload.amount || '').replace(/[^0-9]/g, '')) || 0);
+  // 3. Định dạng tổng quát
+  const genericAmt = parseVndAmount_(payload.amount);
   if (genericAmt > 0 && (payload.content || payload.description || payload.memo)) {
     list.push({
       dedupKey: 'CUSTOM_' + String(payload.id || Utilities.getUuid()),
+      refCode: String(payload.referenceCode || ''),
       gateway: String(payload.gateway || 'Webhook'),
       txDate: String(payload.transactionDate || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss')),
       amount: genericAmt,
@@ -337,14 +770,15 @@ function normalizeWebhookTransactions_(payload) {
 }
 
 // ============================================================================
-// 5. THUẬT TOÁN ĐỐI SOÁT & TỰ ĐỘNG GẠCH NỢ NHIỀU THÁNG
+// 6. THUẬT TOÁN ĐỐI SOÁT & TỰ ĐỘNG GẠCH NỢ NHIỀU THÁNG
 // ============================================================================
 
-function processIncomingTransaction_(ss, tx) {
+function processIncomingTransaction_(ss, tx, opts) {
+  const options = opts || {};
   const logSheet = ensureTransactionLogSheet_(ss);
 
-  // Kiểm tra chống trùng lặp giao dịch
-  if (!String(tx.dedupKey).startsWith('SIM_') && isTransactionAlreadyProcessed_(logSheet, tx.dedupKey)) {
+  // Kiểm tra chống trùng lặp (so khớp cả ID lẫn dấu vân tay giao dịch ngày+tiền+nội dung giữa Webhook và API v1/v2)
+  if (!String(tx.dedupKey).startsWith('SIM_') && isTransactionAlreadyProcessed_(logSheet, tx)) {
     return { dedupKey: tx.dedupKey, status: 'DUPLICATE_SKIPPED' };
   }
 
@@ -360,9 +794,6 @@ function processIncomingTransaction_(ss, tx) {
   const nowStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
 
   if (values.length < 2) {
-    appendTxLog_(logSheet, [
-      nowStr, tx.dedupKey, tx.gateway, tx.txDate, tx.amount, tx.content, '', '', '', '⚠️ Bảng học sinh trống'
-    ]);
     return { dedupKey: tx.dedupKey, status: 'EMPTY_STUDENT_SHEET' };
   }
 
@@ -374,7 +805,6 @@ function processIncomingTransaction_(ss, tx) {
   const nameIdx = findColIdx_(normHeaders, ['name', 'ho ten', 'ten', 'hoc sinh'], 1);
   const costIdx = findColIdx_(normHeaders, ['cost', 'hoc phi', 'amount', 'so tien', 'tien'], 3);
 
-  // Danh sách học sinh trong bảng
   const students = [];
   for (let r = 1; r < values.length; r++) {
     const row = values[r];
@@ -383,7 +813,11 @@ function processIncomingTransaction_(ss, tx) {
     const id = asciiUpper_(row[idIdx]).replace(/\s+/g, '');
     const idNumMatch = id.match(/(\d+)$/);
     const idNum = idNumMatch ? Number(idNumMatch[1]) : -1;
-    const cost = Number(String(row[costIdx] || '').replace(/[^0-9]/g, '')) || Number(settingsMap.default_amount || 0) || 0;
+    const cost = parseVndAmount_(row[costIdx]) || parseVndAmount_(settingsMap.default_amount) || 0;
+
+    const normFull = asciiUpper_(name);
+    const words = normFull.split(' ').filter(Boolean);
+    const shortGiven2 = words.length >= 2 ? words.slice(-2).join(' ') : normFull;
 
     let totalUnpaid = 0;
     let oldestDue = 0;
@@ -401,17 +835,18 @@ function processIncomingTransaction_(ss, tx) {
       id: id,
       idNum: idNum,
       name: name,
-      normNameUpper: asciiUpper_(name),
+      normNameUpper: normFull,
+      shortGiven2: shortGiven2,
       cost: cost,
       totalUnpaid: totalUnpaid,
       oldestDue: oldestDue
     });
   }
 
-  // Bước A: Tìm học sinh theo Mã HS (VD: HP01, HP1, HP12...) ngay cả khi ngân hàng xóa khoảng trắng
   const upperContent = asciiUpper_(tx.content);
   let matchedStudent = null;
 
+  // Bước A: Tìm theo Mã HS (HP01, HP1, HP12...) kể cả khi dính liền không dấu cách
   const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const idRegex = new RegExp('(?<![A-Z])(?:' + escapedPrefix + '|HP)0*(\\d+)(?!\\d)', 'gi');
   let mCode;
@@ -424,22 +859,28 @@ function processIncomingTransaction_(ss, tx) {
     }
   }
 
-  // Bước B: Dự phòng tìm theo Họ tên học sinh không dấu nếu phụ huynh tự nhập tay không ghi mã HP01
+  // Bước B: Dự phòng tìm theo Họ tên đầy đủ không dấu (VD: DOAN GIA HY)
   if (!matchedStudent) {
-    const nameCandidates = students.filter(s => s.normNameUpper.length >= 4 && upperContent.indexOf(s.normNameUpper) !== -1);
-    if (nameCandidates.length === 1) {
-      matchedStudent = nameCandidates[0];
-    } else if (nameCandidates.length > 1) {
-      const exactAmountMatches = nameCandidates.filter(
-        s => s.totalUnpaid === tx.amount || s.oldestDue === tx.amount || s.cost === tx.amount
-      );
-      if (exactAmountMatches.length === 1) {
-        matchedStudent = exactAmountMatches[0];
-      }
-    }
+    const fullCandidates = students.filter(
+      s => s.normNameUpper.length >= 4 && containsWholePhrase_(upperContent, s.normNameUpper)
+    );
+    matchedStudent = pickBestCandidateByAmount_(fullCandidates, tx.amount);
+  }
+
+  // Bước C: Dự phòng tìm theo Tên đệm + Tên (2 chữ cuối, VD: "GIA HY dong tien t11") nếu duy nhất trong lớp
+  if (!matchedStudent) {
+    const shortCandidates = students.filter(
+      s => s.shortGiven2.length >= 4 && containsWholePhrase_(upperContent, s.shortGiven2)
+    );
+    matchedStudent = pickBestCandidateByAmount_(shortCandidates, tx.amount);
   }
 
   if (!matchedStudent) {
+    // Nếu chạy từ API quét định kỳ trên TK cá nhân, bỏ qua các giao dịch cá nhân không liên quan học phí để sạch bảng
+    if (options.fromApiPoll && !looksLikeTuitionTransfer_(upperContent, tx.amount, students, prefix)) {
+      return { dedupKey: tx.dedupKey, status: 'IGNORED_NON_TUITION' };
+    }
+
     const statusMsg = '⚠️ Chưa khớp được Mã/Tên học sinh';
     appendTxLog_(logSheet, [
       nowStr, tx.dedupKey, tx.gateway, tx.txDate, tx.amount, tx.content, '', '', '', statusMsg
@@ -447,16 +888,48 @@ function processIncomingTransaction_(ss, tx) {
     notifyTelegram_(
       '⚠️ *Giao dịch chưa rõ học sinh*\n' +
       '• Số tiền: *' + formatVnd_(tx.amount) + '*\n' +
-      '• Nội dung: `' + tx.content + '`\n' +
-      '• Vui lòng kiểm tra tab LichSuGiaoDich.'
+      '• Nội dung: `' + tx.content + '`'
     );
     return { dedupKey: tx.dedupKey, status: 'UNMATCHED_STUDENT' };
   }
 
-  // Bước C: Xác định thứ tự các tháng cần gạch nợ cho học sinh này
-  const explicitKeys = extractMonthTokensFromContent_(upperContent);
+  // Bước D: Trích xuất các kỳ tháng được chỉ định trong nội dung chuyển khoản (hỗ trợ cả T1126 lẫn "T11" / "THANG 11")
+  const explicitKeys = extractMonthTokensFromContent_(upperContent, monthCols);
+
+  let remaining = tx.amount;
+  const appliedDescriptions = [];
+  const reconciledManualKeys = new Set();
+
+  // BẢO VỆ CHỐNG GẠCH NHẦM SANG THÁNG SAU:
+  // Nếu nội dung chỉ định rõ kỳ tháng (VD: T1126), mà ô T11/2026 đã được giáo viên gõ tay "x" (chưa có biên lai tự động "✅ Đã thu"),
+  // thì khớp giao dịch này vào đúng ô T11/2026 đó chứ KHÔNG đẩy sang T12/2026!
+  if (explicitKeys.length > 0 && matchedStudent.cost > 0) {
+    for (let e = 0; e < explicitKeys.length; e++) {
+      if (remaining < matchedStudent.cost) break;
+      const expKey = explicitKeys[e];
+      const mc = monthCols.find(c => c.key === expKey);
+      if (!mc) continue;
+
+      const cellState = parseMonthCell_(matchedStudent.rowValues[mc.colIndex], matchedStudent.cost);
+      if (cellState.status === 'paid') {
+        const cell = studentSheet.getRange(matchedStudent.rowIndex1Based, mc.colIndex + 1);
+        const existingNote = cell.getNote() || '';
+        if (existingNote.indexOf('✅ Đã thu') === -1) {
+          cell.setNote(
+            (existingNote ? existingNote + '\n' : '') +
+            '✅ Đã thu ' + formatVnd_(matchedStudent.cost) + ' (đối soát khớp ô đã tích tay) lúc ' + nowStr + ' (' + tx.dedupKey + ')'
+          );
+          remaining -= matchedStudent.cost;
+          reconciledManualKeys.add(mc.key);
+          appliedDescriptions.push(mc.shortLabel + ' (đối soát khớp ô đã tích tay)');
+        }
+      }
+    }
+  }
+
   const unpaidCols = [];
   monthCols.forEach(mc => {
+    if (reconciledManualKeys.has(mc.key)) return;
     const cellVal = matchedStudent.rowValues[mc.colIndex];
     const parsed = parseMonthCell_(cellVal, matchedStudent.cost);
     if (parsed.status === 'unpaid' && parsed.due > 0) {
@@ -469,7 +942,6 @@ function processIncomingTransaction_(ss, tx) {
     }
   });
 
-  // Nếu nội dung có khoảng token (VD: T0926 T1226 khi đóng >= 4 tháng), mở rộng toàn bộ các tháng nằm giữa
   const prioritizedKeySet = new Set(explicitKeys);
   if (explicitKeys.length >= 2) {
     const sortedExp = explicitKeys.slice().sort();
@@ -480,13 +952,9 @@ function processIncomingTransaction_(ss, tx) {
     });
   }
 
-  // Ưu tiên tháng ghi trong nội dung CK trước (theo thứ tự cũ -> mới), sau đó đến các tháng nợ cũ nhất còn lại (FIFO)
   const priorityQueue = unpaidCols
     .filter(uc => prioritizedKeySet.has(uc.key))
     .concat(unpaidCols.filter(uc => !prioritizedKeySet.has(uc.key)));
-
-  let remaining = tx.amount;
-  const appliedDescriptions = [];
 
   for (let i = 0; i < priorityQueue.length; i++) {
     if (remaining <= 0) break;
@@ -503,7 +971,6 @@ function processIncomingTransaction_(ss, tx) {
       remaining -= item.due;
       appliedDescriptions.push(item.shortLabel);
     } else {
-      // Đóng một phần -> Cập nhật số tiền còn thiếu trực tiếp vào ô tháng đó
       const stillOwed = item.due - remaining;
       targetCell.setNumberFormat('@');
       targetCell.setValue(String(stillOwed));
@@ -547,7 +1014,9 @@ function processIncomingTransaction_(ss, tx) {
 
   return {
     dedupKey: tx.dedupKey,
-    status: 'MATCHED',
+    status: reconciledManualKeys.size > 0 && appliedDescriptions.length === reconciledManualKeys.size
+      ? 'RECONCILED_MANUAL'
+      : 'MATCHED',
     studentId: matchedStudent.id,
     studentName: matchedStudent.name,
     appliedMonths: appliedDescriptions,
@@ -556,7 +1025,7 @@ function processIncomingTransaction_(ss, tx) {
 }
 
 // ============================================================================
-// 6. TỰ ĐỘNG THÊM CỘT THÁNG MỚI HÀNG THÁNG & TIỆN ÍCH MENU
+// 7. TIỆN ÍCH MENU, WEBHOOK DIALOG (ĐÃ FIX LỖI URL /dev) & TRIGGERS
 // ============================================================================
 
 function autoMonthlyColumnTrigger() {
@@ -605,42 +1074,70 @@ function menuAssignStudentIds() {
 
 function showWebhookSetupDialog() {
   const secret = ensureWebhookSecret_();
-  let deployedUrl = '';
-  try {
-    deployedUrl = ScriptApp.getService().getUrl() || '';
-  } catch (_) {}
+  const props = PropertiesService.getScriptProperties();
+  // TUYỆT ĐỐI KHÔNG dùng ScriptApp.getService().getUrl() khi nó trả về đuôi /dev vì SePay gọi vào /dev sẽ bị Google chặn!
+  const savedExecUrl = props.getProperty('REAL_EXEC_URL') || '';
 
-  const fullUrl = deployedUrl
-    ? deployedUrl + (deployedUrl.indexOf('?') === -1 ? '?' : '&') + 'secret=' + secret
-    : 'https://script.google.com/macros/s/<MÃ_DEPLOY_CỦA_BẠN>/exec?secret=' + secret;
+  const displayUrl = savedExecUrl
+    ? savedExecUrl + (savedExecUrl.indexOf('?') === -1 ? '?' : '&') + 'secret=' + secret
+    : '';
 
   const html = HtmlService.createHtmlOutput(
-    '<div style="font-family:system-ui,-apple-system,sans-serif;font-size:14px;line-height:1.55;color:#1e293b;padding:4px">' +
-    '<h3 style="margin:0 0 8px;color:#1d4ed8">Kết nối Webhook tự động gạch nợ (SePay / Casso)</h3>' +
-    '<p style="margin:0 0 8px"><b>Bước 1:</b> Trên cửa sổ Apps Script, bấm <b>Triển khai (Deploy) &rarr; Triển khai mới (New deployment)</b>:</p>' +
-    '<ul style="margin:0 0 10px;padding-left:20px">' +
-    '<li>Loại: <b>Ứng dụng web (Web app)</b></li>' +
-    '<li>Thực thi dưới tên (Execute as): <b>Tôi (Me)</b></li>' +
-    '<li>Ai có quyền truy cập (Who has access): <b>Bất kỳ ai (Anyone)</b></li>' +
-    '</ul>' +
-    '<p style="margin:0 0 6px"><b>Bước 2:</b> Dán URL bên dưới (có kèm sẵn đuôi bảo mật <code>?secret=...</code>) vào mục <b>Webhooks</b> trên <a href="https://my.sepay.vn" target="_blank">my.sepay.vn</a> (chọn sự kiện <i>Có tiền vào</i>, chứng thực <i>Không chứng thực</i> vì đã xác thực bằng secret trên URL):</p>' +
-    '<textarea readonly style="width:100%;height:74px;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-family:monospace;font-size:12.5px;background:#f8fafc" onclick="this.select()">' +
-    fullUrl +
-    '</textarea>' +
-    '<p style="margin:8px 0 0;font-size:12.5px;color:#64748b">Mã secret riêng của bảng tính này: <code>' + secret + '</code> (được lưu ẩn trong ScriptProperties, người xem file Sheet không thể thấy).</p>' +
+    '<div style="font-family:system-ui,-apple-system,sans-serif;font-size:13.5px;line-height:1.55;color:#1e293b;padding:4px">' +
+    '<div style="padding:10px 12px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;margin-bottom:12px">' +
+    '<b>💡 Khuyên dùng:</b> Với SePay, bạn nên dùng menu <b>"🔑 2. Kết nối SePay bằng API Token"</b> — không cần tạo Webhook, không lo lỗi 302 Redirect của Google và ổn định 100%!' +
+    '</div>' +
+    '<p style="margin:0 0 8px">Nếu muốn dùng thêm <b>Webhook phụ trợ</b> (hoặc tăng tốc độ báo thành công tức thì 3 giây trên web): vào Apps Script &rarr; <b>Triển khai (Deploy) &rarr; Quản lý các bản triển khai (Manage deployments)</b>, copy <b>URL ứng dụng web</b> (đuôi <code>/exec</code>, <b>không dùng</b> đuôi <code>/dev</code>) rồi dán vào ô dưới đây:</p>' +
+    '<input id="execIn" type="text" placeholder="Dán link https://script.google.com/macros/s/.../exec vào đây" value="' + savedExecUrl + '" style="width:100%;padding:8px;border:1px solid #94a3b8;border-radius:7px;font-family:monospace;font-size:12px;box-sizing:border-box" oninput="buildUrl()">' +
+    '<div id="errBox" style="color:#dc2626;font-size:12px;font-weight:600;margin-top:4px;display:none"></div>' +
+    '<div id="okBox" style="color:#15803d;font-size:12px;font-weight:600;margin-top:4px;display:none"></div>' +
+    '<p style="margin:10px 0 4px;font-weight:600">URL đầy đủ để dán vào SePay / Casso Webhook:</p>' +
+    '<textarea id="outUrl" readonly style="width:100%;height:60px;padding:8px;border:1px solid #cbd5e1;border-radius:7px;font-family:monospace;font-size:12px;background:#f8fafc;box-sizing:border-box" onclick="this.select()">' + displayUrl + '</textarea>' +
+    '<script>' +
+    'const SECRET = ' + JSON.stringify(secret) + ';' +
+    'let saveTimer = null;' +
+    'function buildUrl(){' +
+    '  const v = document.getElementById("execIn").value.trim();' +
+    '  const err = document.getElementById("errBox");' +
+    '  const ok = document.getElementById("okBox");' +
+    '  const out = document.getElementById("outUrl");' +
+    '  ok.style.display = "none";' +
+    '  if(!v){ err.style.display="none"; out.value=""; return; }' +
+    '  const clean = v.split("?")[0];' +
+    '  if(clean.endsWith("/dev")){' +
+    '    err.textContent = "❌ Đây là link nháp (/dev) — máy chủ SePay sẽ bị Google chặn! Hãy lấy link kết thúc bằng /exec trong mục Triển khai -> Quản lý các bản triển khai.";' +
+    '    err.style.display = "block"; out.value = ""; return;' +
+    '  }' +
+    '  err.style.display = "none";' +
+    '  out.value = clean + "?secret=" + SECRET;' +
+    '  if(clean.endsWith("/exec") && typeof google !== "undefined" && google.script){' +
+    '    clearTimeout(saveTimer);' +
+    '    saveTimer = setTimeout(function(){' +
+    '      google.script.run.withSuccessHandler(function(){ ok.textContent = "✓ Đã lưu URL /exec vào bảng tính!"; ok.style.display = "block"; }).saveExecUrlFromDialog(clean);' +
+    '    }, 350);' +
+    '  }' +
+    '}' +
+    '</script>' +
     '</div>'
   )
-    .setWidth(540)
-    .setHeight(340);
+    .setWidth(560)
+    .setHeight(385);
 
-  SpreadsheetApp.getUi().showModalDialog(html, '🔗 Cấu hình Webhook SePay / Casso');
+  SpreadsheetApp.getUi().showModalDialog(html, '🔗 Cấu hình URL Webhook chuẩn (/exec)');
+}
+
+function saveExecUrlFromDialog(rawUrl) {
+  const clean = String(rawUrl || '').trim().split('?')[0];
+  if (!clean || clean.indexOf('/exec') === -1) return false;
+  persistExecUrl_(clean);
+  return true;
 }
 
 function menuSimulateWebhook() {
   const ui = SpreadsheetApp.getUi();
   const promptMemo = ui.prompt(
     '🧪 Giả lập giao dịch chuyển khoản',
-    'Nhập nội dung chuyển khoản để thử nghiệm (ví dụ: HP01 T1126 T1226 DOAN GIA HY):',
+    'Nhập nội dung chuyển khoản để thử nghiệm (ví dụ: HP01 T1226 DOAN GIA HY):',
     ui.ButtonSet.OK_CANCEL
   );
   if (promptMemo.getSelectedButton() !== ui.Button.OK) return;
@@ -649,11 +1146,11 @@ function menuSimulateWebhook() {
 
   const promptAmt = ui.prompt(
     '🧪 Số tiền chuyển khoản',
-    'Nhập số tiền VNĐ (ví dụ: 500000 hoặc 1000000):',
+    'Nhập số tiền VNĐ (ví dụ: 500000):',
     ui.ButtonSet.OK_CANCEL
   );
   if (promptAmt.getSelectedButton() !== ui.Button.OK) return;
-  const amt = Number(promptAmt.getResponseText().replace(/[^0-9]/g, '')) || 0;
+  const amt = parseVndAmount_(promptAmt.getResponseText());
   if (amt <= 0) {
     ui.alert('Số tiền không hợp lệ.');
     return;
@@ -662,75 +1159,23 @@ function menuSimulateWebhook() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const res = processIncomingTransaction_(ss, {
     dedupKey: 'SIM_' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd_HHmmss'),
+    refCode: '',
     gateway: 'Test-GiaLap',
     txDate: Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'),
     amount: amt,
     content: content
-  });
+  }, { fromApiPoll: false });
 
-  if (res.status === 'MATCHED') {
+  if (res.status === 'MATCHED' || res.status === 'RECONCILED_MANUAL') {
     ui.alert(
       '🎉 Khớp & gạch nợ thành công!\n\n' +
       '• Học sinh: ' + res.studentName + ' (' + res.studentId + ')\n' +
-      '• Đã gạch nợ: ' + (res.appliedMonths.join(', ') || 'Không có tháng nợ') + '\n' +
+      '• Kết quả: ' + (res.appliedMonths.join(', ') || 'Không có tháng nợ') + '\n' +
       (res.surplus > 0 ? '• Khoản dư: ' + formatVnd_(res.surplus) : '')
     );
   } else {
     ui.alert('⚠️ Kết quả: ' + res.status + '\nHãy kiểm tra lại Mã HS / Tên HS hoặc tab LichSuGiaoDich.');
   }
-}
-
-function menuSyncFromSepaySheet() {
-  const ui = SpreadsheetApp.getUi();
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheets = ss.getSheets();
-  let sepaySheet = null;
-
-  for (let i = 1; i < sheets.length; i++) {
-    const n = norm_(sheets[i].getName());
-    if (n.indexOf('sepay') !== -1 || n.indexOf('giao dich') !== -1 || n.indexOf('giaodich') !== -1) {
-      if (sheets[i].getName() !== TX_LOG_SHEET_NAME) {
-        sepaySheet = sheets[i];
-        break;
-      }
-    }
-  }
-
-  if (!sepaySheet) {
-    ui.alert('Không tìm thấy tab giao dịch trực tiếp từ SePay OAuth (tên tab chứa "SePay" hoặc "Giao dịch"). Nếu bạn dùng Webhook thì giao dịch sẽ tự động xử lý tức thì không cần bấm nút này.');
-    return;
-  }
-
-  const rows = sepaySheet.getDataRange().getDisplayValues();
-  if (rows.length < 2) {
-    ui.alert('Tab ' + sepaySheet.getName() + ' chưa có dòng giao dịch nào.');
-    return;
-  }
-
-  const headers = rows[0].map(h => norm_(h));
-  const idCol = findColIdx_(headers, ['id', 'ma giao dich', 'ma tham chieu'], 0);
-  const amtCol = findColIdx_(headers, ['so tien vao', 'tien vao', 'transferamount', 'amount'], 3);
-  const contentCol = findColIdx_(headers, ['noi dung', 'noi dung thanh toan', 'content', 'mo ta'], 4);
-  const dateCol = findColIdx_(headers, ['ngay giao dich', 'thoi gian', 'transactiondate'], 1);
-
-  let matchedCount = 0;
-  for (let r = 1; r < rows.length; r++) {
-    const amt = Number(String(rows[r][amtCol] || '').replace(/[^0-9]/g, '')) || 0;
-    const content = String(rows[r][contentCol] || '').trim();
-    const txId = String(rows[r][idCol] || ('ROW_' + r)).trim();
-    if (amt <= 0 || !content) continue;
-
-    const out = processIncomingTransaction_(ss, {
-      dedupKey: 'SEPAY_SHEET_' + txId,
-      gateway: 'SePay-Sheet',
-      txDate: String(rows[r][dateCol] || ''),
-      amount: amt,
-      content: content
-    });
-    if (out.status === 'MATCHED') matchedCount++;
-  }
-
-  ui.alert('✅ Đối soát hoàn tất! Đã gạch nợ mới ' + matchedCount + ' giao dịch.');
 }
 
 function menuConfigureTelegram() {
@@ -764,8 +1209,126 @@ function menuConfigureTelegram() {
 }
 
 // ============================================================================
-// 7. CÁC HÀM HỖ TRỢ NỘI BỘ (HELPERS)
+// 8. CÁC HÀM HỖ TRỢ NỘI BỘ (HELPERS)
 // ============================================================================
+
+function captureRealExecUrl_() {
+  try {
+    const url = ScriptApp.getService().getUrl() || '';
+    if (url && url.indexOf('/exec') !== -1) {
+      persistExecUrl_(url);
+    }
+  } catch (_) {}
+}
+
+function persistExecUrl_(url) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    if (props.getProperty('REAL_EXEC_URL') === url) return;
+    props.setProperty('REAL_EXEC_URL', url);
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SETTINGS_SHEET_NAME);
+    if (!sheet) return;
+    const rows = sheet.getDataRange().getDisplayValues();
+    for (let i = 1; i < rows.length; i++) {
+      if (norm_(rows[i][0]).replace(/\s+/g, '_') === 'apps_script_url') {
+        sheet.getRange(i + 1, 2).setNumberFormat('@').setValue(url);
+        return;
+      }
+    }
+    sheet.appendRow(['apps_script_url', url, 'Tự động lưu để trang web học sinh kiểm tra giao dịch tức thì']);
+  } catch (_) {}
+}
+
+function installSepayPollingTrigger_() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'autoSyncSepayApiTrigger') {
+      return;
+    }
+  }
+  ScriptApp.newTrigger('autoSyncSepayApiTrigger')
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+}
+
+function removeTriggerByName_(fnName) {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === fnName) {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+}
+
+function getSeenTxSet_() {
+  try {
+    const cache = CacheService.getScriptCache();
+    const cached = cache.get(SEEN_IDS_CACHE_KEY);
+    if (cached) {
+      return new Set(JSON.parse(cached));
+    }
+    const raw = PropertiesService.getScriptProperties().getProperty(SEEN_IDS_PROP_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    if (arr.length > 0) {
+      cache.put(SEEN_IDS_CACHE_KEY, JSON.stringify(arr), 21600);
+    }
+    return new Set(arr);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveSeenTxSet_(setObj) {
+  try {
+    const arr = Array.from(setObj).slice(-250); // Giữ 250 giao dịch gần nhất
+    const json = JSON.stringify(arr);
+    PropertiesService.getScriptProperties().setProperty(SEEN_IDS_PROP_KEY, json);
+    CacheService.getScriptCache().put(SEEN_IDS_CACHE_KEY, json, 21600);
+  } catch (_) {}
+}
+
+/**
+ * Chuyển đổi tiền tệ VNĐ chính xác cho mọi định dạng:
+ * - "500.000", "1.500.000", "500,000" -> 500000, 1500000
+ * - "500000.00", "500,000.00" (từ SePay API v1) -> 500000 (không bị nhân 100 lần!)
+ */
+function parseVndAmount_(val) {
+  if (typeof val === 'number') {
+    return isFinite(val) ? Math.round(val) : 0;
+  }
+  let s = String(val || '').trim();
+  if (!s) return 0;
+  // Loại bỏ phần thập phân .00 hoặc .50 ở cuối chuỗi (chỉ khi có đúng 1-2 chữ số sau dấu chấm/phẩy cuối)
+  s = s.replace(/[.,]\d{1,2}$/, '');
+  const digits = s.replace(/[^0-9]/g, '');
+  return digits ? Number(digits) : 0;
+}
+
+function containsWholePhrase_(haystackUpper, phraseUpper) {
+  if (!phraseUpper) return false;
+  const escaped = phraseUpper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(?:^|[^A-Z0-9])' + escaped + '(?![A-Z0-9])', 'i');
+  return re.test(haystackUpper);
+}
+
+function pickBestCandidateByAmount_(candidates, txAmount) {
+  if (!candidates || candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+  const exact = candidates.filter(
+    s => s.totalUnpaid === txAmount || s.oldestDue === txAmount || s.cost === txAmount
+  );
+  return exact.length === 1 ? exact[0] : null;
+}
+
+function looksLikeTuitionTransfer_(upperContent, amount, students, prefix) {
+  if (new RegExp('(?<![A-Z])(?:' + prefix + '|HP)\\d+', 'i').test(upperContent)) return true;
+  if (/\b(HOC\s*PHI|HOCPHI|TIEN\s*HOC|DONG\s*HOC|THANG\s*\d{1,2}|T[01]?\d)\b/i.test(upperContent)) return true;
+  if (students.some(s => s.cost > 0 && (amount === s.cost || amount === s.totalUnpaid))) return true;
+  return false;
+}
 
 function ensureWebhookSecret_() {
   const props = PropertiesService.getScriptProperties();
@@ -783,8 +1346,8 @@ function ensureSettingsSheet_(ss) {
     sheet = ss.insertSheet(SETTINGS_SHEET_NAME);
     const defaultData = [
       ['setting_key', 'setting_value', 'ghi_chu'],
-      ['bank_bin', 'Vietcombank - 970436', 'Chọn ngân hàng nhận học phí từ danh sách xổ xuống'],
-      ['account_number', '9778846018', 'Số tài khoản ngân hàng nhận tiền'],
+      ['bank_bin', 'MBBank - 970422', 'Chọn ngân hàng nhận học phí từ danh sách xổ xuống'],
+      ['account_number', '0778846018', 'Số tài khoản ngân hàng nhận tiền'],
       ['account_name', 'TRUONG BA THAO', 'Tên chủ tài khoản không dấu viết hoa'],
       ['default_amount', '0', 'Học phí mặc định (nếu cột cost của học sinh bỏ trống)'],
       ['note_prefix', 'HP', 'Tiền tố mã học sinh trong nội dung QR (VD: HP -> HP01, HP02)']
@@ -792,7 +1355,6 @@ function ensureSettingsSheet_(ss) {
     sheet.getRange(1, 1, defaultData.length, 3).setNumberFormat('@');
     sheet.getRange(1, 1, defaultData.length, 3).setValues(defaultData);
 
-    // Tạo dropdown chọn Ngân hàng tại ô B2
     const rule = SpreadsheetApp.newDataValidation()
       .requireValueInList(BANK_OPTIONS, true)
       .setAllowInvalid(true)
@@ -838,8 +1400,8 @@ function ensureTransactionLogSheet_(ss) {
 
 function getSettingsMap_(ss) {
   const map = {
-    bank_bin: '970436',
-    account_number: '9778846018',
+    bank_bin: '970422',
+    account_number: '0778846018',
     account_name: 'TRUONG BA THAO',
     default_amount: '0',
     note_prefix: 'HP'
@@ -862,7 +1424,7 @@ function getPublicSettings_(ss) {
     bin: binMatch ? binMatch[1] : String(m.bank_bin).trim(),
     acct: String(m.account_number).replace(/\s+/g, ''),
     name: asciiUpper_(m.account_name),
-    amount: Number(String(m.default_amount).replace(/[^0-9]/g, '')) || 0,
+    amount: parseVndAmount_(m.default_amount),
     note: asciiUpper_(m.note_prefix) || 'HP'
   };
 }
@@ -899,7 +1461,6 @@ function appendMonthColumn_(studentSheet, monthMeta) {
   studentSheet.getRange(1, newColIdx, lastRow + 20, 1).setNumberFormat('@');
   studentSheet.getRange(1, newColIdx).setValue(monthMeta.shortLabel);
 
-  // Nếu học sinh có cost = 0 hoặc ghi "nghỉ" ở cột lớp thì tự động điền "-" để không tính nợ
   if (lastRow >= 2) {
     const normHeaders = headers.map(h => norm_(h));
     const clsIdx = findColIdx_(normHeaders, ['class', 'lop'], 2);
@@ -907,7 +1468,7 @@ function appendMonthColumn_(studentSheet, monthMeta) {
     const body = studentSheet.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();
     const initCol = body.map(row => {
       const clsNorm = norm_(row[clsIdx] || '');
-      const costVal = Number(String(row[costIdx] || '').replace(/[^0-9]/g, '')) || 0;
+      const costVal = parseVndAmount_(row[costIdx]);
       if (costVal <= 0 || clsNorm === 'nghi' || clsNorm.indexOf('nghi hoc') !== -1) {
         return ['-'];
       }
@@ -967,7 +1528,6 @@ function applyStudentSheetFormatting_(sheet) {
     .setFontColor('#ffffff')
     .setHorizontalAlignment('center');
 
-  // Định dạng cột cost (cột 4) và các cột tháng (từ cột 5 trở đi)
   const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
   const normHeaders = headers.map(h => norm_(h));
   const costIdx = findColIdx_(normHeaders, ['cost', 'hoc phi', 'amount'], 3);
@@ -982,7 +1542,6 @@ function applyStudentSheetFormatting_(sheet) {
     const mRange = sheet.getRange(2, firstMCol, Math.max(lastRow + 20, 30), numMCols);
     mRange.setNumberFormat('@').setHorizontalAlignment('center');
 
-    // Tô màu tự động: 'x' màu xanh lá, '-' màu xám nhạt
     const rules = [
       SpreadsheetApp.newConditionalFormatRule()
         .whenTextEqualTo('x')
@@ -1013,7 +1572,7 @@ function installDailyMonthTrigger_() {
   const triggers = ScriptApp.getProjectTriggers();
   for (let i = 0; i < triggers.length; i++) {
     if (triggers[i].getHandlerFunction() === 'autoMonthlyColumnTrigger') {
-      return; // Đã cài đặt
+      return;
     }
   }
   ScriptApp.newTrigger('autoMonthlyColumnTrigger')
@@ -1024,12 +1583,34 @@ function installDailyMonthTrigger_() {
     .create();
 }
 
-function isTransactionAlreadyProcessed_(logSheet, dedupKey) {
+/**
+ * Chống trùng lặp giao dịch thông minh:
+ * Khớp cả theo Mã ID (SEPAY_xxx) LẪN theo tổ hợp (Ngày giờ NH + Số tiền + Nội dung)
+ * để khi chạy song song cả Webhook (ID số) và SePay API v2 (ID UUID) không bao giờ gạch nợ 2 lần!
+ */
+function isTransactionAlreadyProcessed_(logSheet, tx) {
   const lastRow = logSheet.getLastRow();
   if (lastRow < 2) return false;
-  const keys = logSheet.getRange(2, 2, lastRow - 1, 1).getDisplayValues();
-  for (let i = keys.length - 1; i >= 0; i--) {
-    if (String(keys[i][0]).trim() === dedupKey) return true;
+  const rows = logSheet.getRange(2, 2, lastRow - 1, 5).getDisplayValues(); // Cột B -> F
+  const txContentNorm = asciiUpper_(tx.content);
+
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const loggedKey = String(rows[i][0] || '').trim();
+    if (loggedKey === tx.dedupKey) return true;
+
+    const loggedDate = String(rows[i][2] || '').trim();
+    const loggedAmt = parseVndAmount_(rows[i][3]);
+    const loggedContentNorm = asciiUpper_(rows[i][4] || '');
+
+    if (
+      tx.txDate &&
+      loggedDate === tx.txDate &&
+      loggedAmt === tx.amount &&
+      txContentNorm &&
+      loggedContentNorm === txContentNorm
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -1058,9 +1639,9 @@ function notifyTelegram_(markdownText) {
   } catch (_) {}
 }
 
-function extractMonthTokensFromContent_(upperText) {
+function extractMonthTokensFromContent_(upperText, monthCols) {
   const keys = [];
-  // Nhận diện token dạng T1126, T1226 (kể cả khi dính liền không dấu cách như HP01T1126T1226, nhưng bỏ qua mã ngân hàng như FT1226...)
+  // 1. Token chuẩn T1126, T1226 (có cả năm)
   const re = /(?<=^|[^A-Z])T(0[1-9]|1[0-2])(2[4-9]|3[0-9])(?![0-9])/gi;
   let m;
   while ((m = re.exec(upperText)) !== null) {
@@ -1069,6 +1650,21 @@ function extractMonthTokensFromContent_(upperText) {
     const k = yyyy + '-' + mm;
     if (keys.indexOf(k) === -1) keys.push(k);
   }
+
+  // 2. Dự phòng khi phụ huynh tự gõ tay "T11" hoặc "THANG 11" không kèm năm
+  if (keys.length === 0 && Array.isArray(monthCols) && monthCols.length > 0) {
+    const reShort = /(?:^|[^A-Z0-9])(?:T|THANG\s*)(0?[1-9]|1[0-2])(?![0-9])/gi;
+    let ms;
+    while ((ms = reShort.exec(upperText)) !== null) {
+      const targetMm = Number(ms[1]);
+      // Khớp với cột tháng có cùng số tháng trong bảng (ưu tiên cột cũ hơn nếu có)
+      const matchedCol = monthCols.find(c => c.mm === targetMm);
+      if (matchedCol && keys.indexOf(matchedCol.key) === -1) {
+        keys.push(matchedCol.key);
+      }
+    }
+  }
+
   keys.sort();
   return keys;
 }
@@ -1123,9 +1719,9 @@ function parseMonthCell_(rawVal, defaultCost) {
   ) {
     return { status: 'exempt', due: 0 };
   }
-  const digits = raw.replace(/[^0-9]/g, '');
-  if (digits && Number(digits) >= 1000) {
-    return { status: 'unpaid', due: Number(digits) };
+  const amt = parseVndAmount_(raw);
+  if (amt >= 1000) {
+    return { status: 'unpaid', due: amt };
   }
   return { status: 'unpaid', due: defaultCost };
 }

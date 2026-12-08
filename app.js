@@ -75,6 +75,17 @@
     return Number(n || 0).toLocaleString('vi-VN') + ' ₫';
   }
 
+  function parseVndAmount(val) {
+    if (typeof val === 'number') {
+      return Number.isFinite(val) ? Math.round(val) : 0;
+    }
+    let s = String(val ?? '').trim();
+    if (!s) return 0;
+    s = s.replace(/[.,]\d{1,2}$/, '');
+    const digits = s.replace(/[^0-9]/g, '');
+    return digits ? Number(digits) : 0;
+  }
+
   function resolveBankBin(raw) {
     const val = String(raw || '').trim();
     if (!val) return STATE.settings.bin || '970436';
@@ -217,18 +228,15 @@
     }
 
     // Numeric custom amount or remaining partial balance
-    const digitsOnly = raw.replace(/[^0-9]/g, '');
-    if (digitsOnly) {
-      const numericAmount = Number(digitsOnly);
-      if (numericAmount >= 1000) {
-        return {
-          status: 'unpaid',
-          due: numericAmount,
-          isCustom: true,
-          isPartial: defaultCost > 0 && numericAmount < defaultCost,
-          raw
-        };
-      }
+    const numericAmount = parseVndAmount(raw);
+    if (numericAmount >= 1000) {
+      return {
+        status: 'unpaid',
+        due: numericAmount,
+        isCustom: true,
+        isPartial: defaultCost > 0 && numericAmount < defaultCost,
+        raw
+      };
     }
 
     return {
@@ -399,8 +407,7 @@
         if (!id) id = makeStudentCode(seq);
 
         const cls = String(cols[resolvedClsIdx] ?? '').trim();
-        const rawCost = String(cols[resolvedCostIdx] ?? '').replace(/[^0-9]/g, '');
-        const defaultCost = Number(rawCost) || Number(STATE.settings.amount) || 0;
+        const defaultCost = parseVndAmount(cols[resolvedCostIdx]) || parseVndAmount(STATE.settings.amount) || 0;
 
         const monthRecords = monthCols.map(mc => {
           const cellInfo = parseMonthCell(cols[mc.colIndex], defaultCost);
@@ -439,7 +446,7 @@
 
       const id = makeStudentCode(seq);
       const cls = String(cols[1] ?? '').trim();
-      const defaultCost = Number(String(cols[2] ?? '').replace(/[^0-9]/g, '')) || Number(STATE.settings.amount) || 0;
+      const defaultCost = parseVndAmount(cols[2]) || parseVndAmount(STATE.settings.amount) || 0;
       const paidVal = norm(cols[3] ?? '');
       const currentPaid = paidVal === 'x' || paidVal === 'true' || paidVal === '1' || paidVal === 'co';
 
@@ -525,11 +532,14 @@
       STATE.settings.name = asciiUpper(map.account_name || map.chu_tai_khoan);
     }
     if (map.default_amount || map.hoc_phi_mac_dinh) {
-      const amt = Number(String(map.default_amount || map.hoc_phi_mac_dinh).replace(/[^0-9]/g, ''));
+      const amt = parseVndAmount(map.default_amount || map.hoc_phi_mac_dinh);
       if (amt >= 0) STATE.settings.amount = amt;
     }
     if (map.note_prefix || map.tien_to) {
       STATE.settings.note = asciiUpper(map.note_prefix || map.tien_to) || 'HP';
+    }
+    if (!STATE.appsScriptUrl && map.apps_script_url && map.apps_script_url.includes('/exec')) {
+      STATE.appsScriptUrl = map.apps_script_url.split('?')[0].trim();
     }
   }
 
@@ -537,24 +547,29 @@
 
   async function fetchSheetData() {
     if (STATE.appsScriptUrl) {
-      const sep = STATE.appsScriptUrl.includes('?') ? '&' : '?';
-      const resp = await fetch(`${STATE.appsScriptUrl}${sep}action=data&t=${Date.now()}`, {
-        cache: 'no-store'
-      });
-      if (!resp.ok) throw new Error('Apps Script HTTP ' + resp.status);
-      const json = await resp.json();
-      if (json.settings) {
-        STATE.settings = {
-          ...STATE.settings,
-          ...json.settings,
-          bin: resolveBankBin(json.settings.bin)
-        };
-      }
-      if (Array.isArray(json.rows)) {
-        const parsed = parseStudentRows(json.rows);
-        STATE.months = parsed.months;
-        STATE.students = parsed.students;
-        return;
+      try {
+        const sep = STATE.appsScriptUrl.includes('?') ? '&' : '?';
+        const resp = await fetch(`${STATE.appsScriptUrl}${sep}action=data&t=${Date.now()}`, {
+          cache: 'no-store'
+        });
+        if (!resp.ok) throw new Error('Apps Script HTTP ' + resp.status);
+        const json = await resp.json();
+        if (json.settings) {
+          STATE.settings = {
+            ...STATE.settings,
+            ...json.settings,
+            bin: resolveBankBin(json.settings.bin)
+          };
+        }
+        if (Array.isArray(json.rows)) {
+          const parsed = parseStudentRows(json.rows);
+          STATE.months = parsed.months;
+          STATE.students = parsed.students;
+          return;
+        }
+      } catch (_) {
+        // Nếu URL Web App bị thay đổi hoặc chưa cấp quyền, tự động quay về đọc trực tiếp CSV từ Google Sheets
+        STATE.appsScriptUrl = '';
       }
     }
 
